@@ -44,6 +44,9 @@ from halal_bot.signals.strategy import generate_signals
 
 
 MIN_ORDER_DOLLARS = 1.0  # Alpaca rejects fractional orders below $1 notional
+# generate_signals needs a full slow SMA and a full MACD (slow EMA + signal
+# line); with fewer rows the indicator library returns None instead of a frame.
+MIN_HISTORY_ROWS = max(CONFIG.signal.sma_slow, CONFIG.signal.macd_slow + CONFIG.signal.macd_signal) + 1
 
 
 def _days_since(date_str: str | None, today: date) -> int:
@@ -182,11 +185,28 @@ class DailyRunner:
         exit_signal: dict[str, bool] = {}
         signal_reason: dict[str, str] = {}
 
+        unusable_data: list[str] = []
         for ticker in state.compliant_universe:
             df = fetch_history(ticker, period_years=1, use_cache=False)
             if df.empty:
                 continue
-            sig = generate_signals(df)
+            try:
+                if len(df) < MIN_HISTORY_ROWS:
+                    raise ValueError(f"only {len(df)} rows of history, need {MIN_HISTORY_ROWS}")
+                sig = generate_signals(df)
+            except Exception as e:
+                # One ticker with short/glitchy history makes the indicator
+                # library return None, and that used to crash the whole run
+                # (3 silent nights in a row, Nov 29 - Dec 1 2026) -- no
+                # exits, no stop-losses, no entries for anyone. Skip it,
+                # report it in the summary, keep trading the rest.
+                log_event("signal_data_unusable", f"{ticker}: {e}")
+                unusable_data.append(ticker)
+                if ticker in account.positions:
+                    # No signal for it, but stop-loss / profit-take only
+                    # need a price, so a held position stays protected.
+                    latest_price[ticker] = float(df["Close"].iloc[-1])
+                continue
             last = sig.iloc[-1]
             latest_price[ticker] = float(last["Close"])
             entry_signal[ticker] = bool(last["entry_signal"])
@@ -195,6 +215,11 @@ class DailyRunner:
             log_signal(ticker, str(sig.index[-1].date()), entry_signal[ticker],
                        exit_signal[ticker], signal_reason[ticker],
                        {"close": latest_price[ticker], "rsi": float(last["rsi"])})
+
+        if unusable_data:
+            shown = ", ".join(sorted(unusable_data)[:10])
+            more = f" (+{len(unusable_data) - 10} more)" if len(unusable_data) > 10 else ""
+            self._note(f"⚠️ Skipped {len(unusable_data)} ticker(s) with unusable price data today: {shown}{more}")
 
         # Held positions that fell out of the compliant universe (failed
         # re-screen, pending manual compliance review — see above) are

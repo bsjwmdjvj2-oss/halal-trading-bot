@@ -13,6 +13,8 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pandas as pd
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import halal_bot.live.daily_runner as daily_runner
@@ -45,7 +47,9 @@ class FakeAlpacaClient:
         return []
 
 
-def main() -> None:
+def run_dry(fetch_history_override=None) -> str:
+    """One full dry-run pass against a throwaway state file. Optionally
+    swaps daily_runner.fetch_history to inject bad market data."""
     # Redirect state_store.STATE_PATH to a throwaway file for this run.
     # load_state()/save_state() both resolve STATE_PATH as a module global,
     # so reassigning it here covers every caller (this test, daily_runner)
@@ -67,9 +71,39 @@ def main() -> None:
         ))
 
         daily_runner.AlpacaClient = FakeAlpacaClient  # monkeypatch
+        real_fetch = daily_runner.fetch_history
+        if fetch_history_override:
+            daily_runner.fetch_history = fetch_history_override
+        try:
+            return daily_runner.DailyRunner(live=False).run_once()
+        finally:
+            daily_runner.fetch_history = real_fetch
 
-        runner = daily_runner.DailyRunner(live=False)
-        summary = runner.run_once()
+
+def test_short_history_ticker_does_not_crash_the_run() -> None:
+    """Regression: a ticker whose fresh Yahoo history is too short makes the
+    indicator library return None, and `None.columns` used to take down the
+    whole nightly run (3 missed nights in a row, Nov 29 - Dec 1 2026)."""
+    real_fetch = daily_runner.fetch_history
+
+    def flaky_fetch(ticker, period_years, use_cache=True):
+        if ticker == "AAPL":  # the held position: Yahoo returned only 10 rows, at a price far below entry
+            idx = pd.date_range(end="2026-12-01", periods=10, freq="B")
+            return pd.DataFrame({"Open": 100.0, "High": 100.0, "Low": 100.0, "Close": 100.0,
+                                 "Volume": 1_000_000.0}, index=idx)
+        return real_fetch(ticker, period_years, use_cache)
+
+    summary = run_dry(flaky_fetch)
+    assert "unusable price data" in summary and "AAPL" in summary, summary
+    assert "STOP" in summary.upper(), (
+        "held ticker with bad signal data must still be priced so stop-loss protects it:\n" + summary
+    )
+    print("PASS: a short-history ticker is skipped and reported, the run completes, "
+          "and the held position's stop-loss still fires")
+
+
+def main() -> None:
+    summary = run_dry()
 
     assert summary, "expected a non-empty summary"
     assert "Equity" in summary
@@ -77,6 +111,8 @@ def main() -> None:
     print(summary)
     print("\nPASS: dry-run completed without submitting any orders")
     print("PASS: state I/O stayed isolated from the real data/live_state.json")
+
+    test_short_history_ticker_does_not_crash_the_run()
 
 
 if __name__ == "__main__":
