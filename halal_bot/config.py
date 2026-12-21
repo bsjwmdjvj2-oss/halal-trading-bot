@@ -147,6 +147,13 @@ class TelegramConfig:
 
 
 @dataclass(frozen=True)
+class SecConfig:
+    """SEC EDGAR requires every request to identify the caller, e.g.
+    "Your Name you@example.com" -- used by halal_bot.research.holdings_news."""
+    user_agent: str = os.getenv("SEC_USER_AGENT", "")
+
+
+@dataclass(frozen=True)
 class PythonAnywhereConfig:
     """PythonAnywhere's account API (https://www.pythonanywhere.com/api/v0/)
     -- used only by /restart in halal_bot.telegram.bot, to restart the
@@ -171,6 +178,7 @@ class Config:
     tipranks: TipRanksConfig = field(default_factory=TipRanksConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     pythonanywhere: PythonAnywhereConfig = field(default_factory=PythonAnywhereConfig)
+    sec: SecConfig = field(default_factory=SecConfig)
     watchlist_path: Path = ROOT_DIR / "data" / "watchlist.yaml"
     log_dir: Path = ROOT_DIR / "logs"
 

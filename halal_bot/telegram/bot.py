@@ -203,6 +203,26 @@ def build_application(portfolio_status_fn=None):
         await query.edit_message_reply_markup(reply_markup=None)  # no double-tap
         await _restart(query.message)
 
+    async def holdings_news_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Same news section the daily summary carries, on demand."""
+        print("[telegram] /holdings_news received")
+        if not _authorized(update):
+            return
+        from halal_bot.broker.alpaca_client import AlpacaClient
+        from halal_bot.research.holdings_news import holdings_news_text
+
+        await update.message.reply_text("🔎 Checking SEC filings and headlines on your holdings...")
+        try:
+            # Blocking HTTP + Alpaca calls -- keep them off the bot's event loop.
+            text = await asyncio.to_thread(
+                lambda: holdings_news_text(list(AlpacaClient().get_account_snapshot().positions))
+            )
+        except Exception as e:
+            log_event("holdings_news_cmd_failed", str(e))
+            await update.message.reply_text(f"⚠️ News check failed: {e}")
+            return
+        await update.message.reply_text(text or "No individual stocks held right now (anchor ETFs are skipped).")
+
     async def update_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         """`git pull` on the PythonAnywhere checkout this bot runs from. New
         code only takes effect after a restart, so a pull that actually
@@ -423,6 +443,7 @@ def build_application(portfolio_status_fn=None):
             BotCommand("news", "TipRanks market pulse & headlines"),
             BotCommand("pause", "Stop opening new positions"),
             BotCommand("resume", "Resume trading"),
+            BotCommand("holdings_news", "SEC filings & headlines on your holdings (24h)"),
             BotCommand("update", "Pull the latest code (git pull)"),
             BotCommand("restart", "Restart the bot (after a git pull deploy)"),
         ])
@@ -441,6 +462,7 @@ def build_application(portfolio_status_fn=None):
     application.add_handler(CommandHandler("news", news_cmd))
     application.add_handler(CommandHandler("pause", pause_cmd))
     application.add_handler(CommandHandler("resume", resume_cmd))
+    application.add_handler(CommandHandler("holdings_news", holdings_news_cmd))
     application.add_handler(CommandHandler("update", update_cmd))
     application.add_handler(CommandHandler("restart", restart_cmd))
     application.add_handler(CallbackQueryHandler(restart_button, pattern="^restart$"))

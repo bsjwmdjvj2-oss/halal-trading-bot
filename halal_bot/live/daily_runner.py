@@ -448,6 +448,9 @@ class DailyRunner:
         self._note(summary)
 
         if self.live:
+            news = self._holdings_news(account)
+            if news:
+                self._note(news)
             log_equity_snapshot(today.isoformat(), account.equity, account.cash)
             state.previous_equity = account.equity
             save_state(state)
@@ -510,6 +513,17 @@ class DailyRunner:
         if portfolio.trading_paused:
             lines.append("⏸️ Status: PAUSED")
         return "\n".join(lines)
+
+    def _holdings_news(self, account: AccountSnapshot) -> str | None:
+        """New SEC 8-Ks / headlines on held stocks. Informational only and
+        best-effort -- a news failure must never break the trading summary."""
+        from halal_bot.research.holdings_news import holdings_news_text
+
+        try:
+            return holdings_news_text(list(account.positions))
+        except Exception as e:
+            log_event("holdings_news_failed", str(e))
+            return None
 
     def _ai_narrate(self, account: AccountSnapshot, portfolio: PortfolioState,
                      period_return_pct: float) -> str | None:
