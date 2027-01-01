@@ -8,18 +8,11 @@ rather than two copies drifting apart.
 from __future__ import annotations
 
 import glob
-import json
 from pathlib import Path
 
 from halal_bot.broker.alpaca_client import AlpacaClient
 from halal_bot.config import CONFIG
-
-
-def _read_jsonl(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
-    with open(path) as f:
-        return [json.loads(line) for line in f if line.strip()]
+from halal_bot.dashboard.data import read_jsonl
 
 
 def _reconcile_with_alpaca_history(trades: list[dict], client: AlpacaClient) -> list[dict]:
@@ -80,10 +73,11 @@ def build_dashboard_snapshot() -> dict:
     client = AlpacaClient()
     account = client.get_account_snapshot()
 
-    equity_history = _read_jsonl(CONFIG.log_dir / "equity_history.jsonl")
+    equity_path = CONFIG.log_dir / "equity_history.jsonl"
+    equity_history = read_jsonl(equity_path) if equity_path.exists() else []
     trades = []
     for path in sorted(glob.glob(str(CONFIG.log_dir / "trades_*.jsonl"))):
-        trades.extend(_read_jsonl(Path(path)))
+        trades.extend(read_jsonl(Path(path)))
     trades = _reconcile_with_alpaca_history(trades, client)
 
     # Deferred import: keeps yfinance off the Flask app's import path until a

@@ -27,6 +27,12 @@ class ScreeningConfig:
         "Conventional Defense/Weapons",
     )
     rescreen_interval_days: int = 30       # monthly re-screening cadence
+    # More than this share of the watchlist with no fundamentals data means the
+    # data provider failed (normally 1 of 143): keep the last verified list.
+    max_unscreened_share: float = 0.10
+    # A ticker with no data keeps its last verdict only this long (live only):
+    # the monthly cadence plus about two weeks of nightly retries.
+    max_verdict_age_days: int = 45
 
 
 @dataclass(frozen=True)
@@ -82,6 +88,8 @@ class RiskConfig:
     # cleanly-passing values, since single-position concentration risk is real and
     # non-linear past some point this sweep didn't pin down precisely.
     stop_loss_pct: float = 0.18              # 15-20% below entry
+    stop_loss_cooldown_days: int = 30        # live only: no re-buy this long after a stop-loss
+                                             # (or, for the TipRanks bucket, a signal exit)
     profit_take_trigger_pct: float = 0.30    # scale out after 30%+ gain
     profit_take_scale_out_pct: float = 0.25  # sell 25% of position on trigger
     drawdown_pause_pct: float = 0.175        # pause new entries at 15-20% off peak

@@ -23,6 +23,9 @@ class Fundamentals:
     interest_income: float | None
     sector: str | None
     industry: str | None
+    # False = no statement came back at all. yfinance swallows rate limits and
+    # returns an empty table, so "no interest income" can't be told apart from it.
+    income_statement_obtained: bool = True
 
     def missing_fields(self) -> list[str]:
         return [
@@ -49,11 +52,17 @@ def fetch_fundamentals(ticker: str) -> Fundamentals:
     info = t.info or {}
 
     interest_income = None
+    obtained = False
     try:
         income_stmt = t.income_stmt
-        if income_stmt is not None and "Interest Income" in income_stmt.index:
+        obtained = income_stmt is not None and not income_stmt.empty
+        if obtained and "Interest Income" in income_stmt.index:
             interest_income = _clean(income_stmt.loc["Interest Income"].iloc[0])
-    except Exception:
+    except Exception as e:
+        # A rate limit is not "no interest income": passing it over would skip
+        # the impure-income check. Let the screen record the ticker as unchecked.
+        if type(e).__name__ == "YFRateLimitError" or "rate limit" in str(e).lower():
+            raise
         interest_income = None
 
     return Fundamentals(
@@ -65,4 +74,5 @@ def fetch_fundamentals(ticker: str) -> Fundamentals:
         interest_income=interest_income,
         sector=info.get("sector"),
         industry=info.get("industry"),
+        income_statement_obtained=obtained,
     )

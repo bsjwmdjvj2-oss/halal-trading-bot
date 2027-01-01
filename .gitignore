@@ -16,3 +16,12 @@ data/ml_model_meta.json
 research_results/
 .DS_Store
 *.egg-info/
+
+# Copies of .env hold live API keys and this repo is public
+.env.*
+!.env.example
+data/live_state.json.bak*
+data/live_state.lock
+data/live_state.run.lock
+graphify-out/
+_workspace/

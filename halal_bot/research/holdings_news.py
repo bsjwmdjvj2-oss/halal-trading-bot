@@ -1,19 +1,17 @@
 """Fresh news on the stocks the account actually holds -- SEC 8-K filings
 (earnings, deals, executive changes) plus Yahoo Finance headlines -- for the
-daily Telegram summary and the /holdings_news command.
+/holdings_news command.
 
 Anchor ETFs are skipped (no 8-Ks, headlines are noise). Everything is
 best-effort: a failed source or ticker is dropped (and noted), never raised,
-so a news hiccup can't break the trading run's summary.
+so one failing source can't lose the rest.
 
 SEC requires every request to identify the caller (https://www.sec.gov/os/
 webmaster-faq#developers): set SEC_USER_AGENT="Your Name you@example.com" in
 .env. Without it the 8-K check is skipped and the section says so; headlines
 still run. Yahoo's RSS feed is unofficial and can lag or rate-limit.
 
-The window is exactly the last 24h, matching the once-a-day job cadence, so
-consecutive daily summaries don't repeat items and no "already seen" state
-is needed.
+The window is the last 24h, so no "already seen" state is needed.
 """
 from __future__ import annotations
 
@@ -28,6 +26,8 @@ from halal_bot.logging_utils import log_event
 
 LOOKBACK_HOURS = 24
 MAX_HEADLINES_PER_TICKER = 3
+# Common bracketed abbreviations that are not another company's ticker.
+NOT_TICKERS = {"AI", "CEO", "CFO", "EPS", "ETF", "FDA", "GDP", "IPO", "SEC", "EU", "UK", "US"}
 
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
@@ -153,7 +153,12 @@ def fetch_headlines(tickers: list[str], http, since: datetime,
                 when = parsedate_to_datetime(node.findtext("pubDate")).astimezone(timezone.utc)
                 title = (node.findtext("title") or "").strip()
                 body = f"{title} {node.findtext('description') or ''}"
-                if title and when >= since and is_about(body, ticker, (names or {}).get(ticker, "")):
+                name = (names or {}).get(ticker, "")
+                # "Carpenter (CRS) vs its peers" mentions us only in the blurb: that's their story.
+                other_company = set(re.findall(r"\(([A-Z]{2,5})\)", title)) - {ticker} - NOT_TICKERS
+                if other_company and not is_about(title, ticker, name):
+                    continue
+                if title and when >= since and is_about(body, ticker, name):
                     found.append(NewsItem(ticker, "headline", when, title))
             items.extend(sorted(found, key=lambda i: i.when, reverse=True)[:MAX_HEADLINES_PER_TICKER])
         except Exception as e:
@@ -203,7 +208,7 @@ def holdings_news_text(tickers: list[str], now: datetime | None = None, http=Non
             items += sec_items
             notes += sec_notes
         else:
-            notes.append("8-K check off: set SEC_USER_AGENT=\"Your Name you@example.com\" in .env")
+            notes.append("8-K check off: add SEC_USER_AGENT to .env (your name and email)")
         head_items, head_notes = fetch_headlines(tickers, client, since, names)
         items += head_items
         notes += head_notes

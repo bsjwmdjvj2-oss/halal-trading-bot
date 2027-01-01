@@ -29,3 +29,11 @@ jobs:
         # needing real credentials. May occasionally be flaky if Yahoo
         # Finance rate-limits GitHub's shared runners; re-run if so.
         run: python tests/test_daily_runner.py
+
+      - name: Safety tests (offline fault injection)
+        run: python tests/test_trading_safety.py
+
+      - name: News and crash-alert tests (offline)
+        run: |
+          python tests/test_holdings_news.py
+          python tests/test_run_daily_alerts.py

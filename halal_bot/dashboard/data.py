@@ -3,11 +3,32 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
 
 from halal_bot.config import CONFIG
+from halal_bot.logging_utils import log_event
+
+
+def read_jsonl(path: Path, strict: bool = False) -> list[dict]:
+    """Every complete record. A half-written line (process killed, disk full)
+    is skipped so reports don't crash -- unless strict, for callers who must
+    not guess what the lost line said (raises ValueError)."""
+    records = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                if strict:
+                    raise ValueError(f"damaged line in {path.name}") from e
+                log_event("bad_log_line", f"{path.name}: {e}")
+    return records
 
 
 def load_equity_history() -> pd.Series:
@@ -17,12 +38,7 @@ def load_equity_history() -> pd.Series:
     if not path.exists():
         return pd.Series(dtype=float)
 
-    records = []
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                records.append(json.loads(line))
+    records = read_jsonl(path)
     if not records:
         return pd.Series(dtype=float)
 
@@ -50,16 +66,14 @@ def total_pnl_line(current_equity: float) -> str | None:
     )
 
 
-def load_all_trades() -> pd.DataFrame:
-    """Concatenates every logs/trades_*.jsonl file. Empty DataFrame if none exist."""
+def load_all_trades(strict_since: date | None = None) -> pd.DataFrame:
+    """Concatenates every logs/trades_*.jsonl file. Empty DataFrame if none exist.
+    A damaged line in a file dated strict_since or later raises ValueError."""
     paths = sorted(CONFIG.log_dir.glob("trades_*.jsonl"))
     records = []
-    for path in paths:
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    records.append(json.loads(line))
+    for path in paths:  # named trades_YYYY-MM-DD.jsonl
+        strict = strict_since is not None and path.stem[-10:] >= strict_since.isoformat()
+        records.extend(read_jsonl(path, strict=strict))
     if not records:
         return pd.DataFrame(columns=["date", "ticker", "action", "category", "shares",
                                       "price", "notional", "reason", "portfolio_equity", "pnl"])

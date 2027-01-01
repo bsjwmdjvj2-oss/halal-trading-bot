@@ -67,7 +67,6 @@ stocks:
   - {ticker: DIS,   sector: Communication Services}
   - {ticker: TMUS,  sector: Communication Services}
   - {ticker: TTD,   sector: Communication Services}
-  - {ticker: ROKU,  sector: Communication Services}
 
   # Consumer Discretionary
   - {ticker: AMZN,  sector: Consumer Discretionary}

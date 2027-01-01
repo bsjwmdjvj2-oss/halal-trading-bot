@@ -204,7 +204,7 @@ def build_application(portfolio_status_fn=None):
         await _restart(query.message)
 
     async def holdings_news_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Same news section the daily summary carries, on demand."""
+        """News on held stocks, only when asked (not part of the daily summary)."""
         print("[telegram] /holdings_news received")
         if not _authorized(update):
             return
@@ -270,9 +270,11 @@ def build_application(portfolio_status_fn=None):
                                         else "DRY RUN (LIVE_TRADING_ENABLED=false)...")
             )
             from halal_bot.broker.alpaca_client import AlpacaNotConfiguredError
-            from halal_bot.live.daily_runner import run_once
 
             try:
+                # Inside the try: after /update without a restart this import can fail.
+                from halal_bot.live.daily_runner import run_once
+
                 # Runs in a worker thread: run_once() is blocking (yfinance +
                 # Alpaca calls across the whole watchlist) and internally
                 # calls asyncio.run() for its own Telegram send when live —

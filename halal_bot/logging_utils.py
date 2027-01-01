@@ -23,12 +23,22 @@ def _log_path(prefix: str) -> Path:
     return CONFIG.log_dir / f"{prefix}_{day}.jsonl"
 
 
+def _append_line(path: Path, line: str) -> None:
+    """Appends one record on its own line: if a killed process left a torn line
+    behind, the new record must not be glued onto it and lost too."""
+    with _lock:
+        with open(path, "a+b") as f:  # append mode: writes always go to the end
+            if f.seek(0, 2):
+                f.seek(-1, 2)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write(line.encode() + b"\n")
+
+
 def _write(prefix: str, record: dict[str, Any]) -> None:
     record = {"timestamp": datetime.now(timezone.utc).isoformat(), **record}
     line = json.dumps(record, default=str)
-    with _lock:
-        with open(_log_path(prefix), "a") as f:
-            f.write(line + "\n")
+    _append_line(_log_path(prefix), line)
 
 
 def log_signal(ticker: str, date: str, entry: bool, exit: bool, reason: str, indicators: dict) -> None:
@@ -81,9 +91,7 @@ def log_equity_snapshot(date: str, equity: float, cash: float) -> None:
     CONFIG.log_dir.mkdir(parents=True, exist_ok=True)
     record = {"timestamp": datetime.now(timezone.utc).isoformat(), "date": date,
               "equity": equity, "cash": cash}
-    with _lock:
-        with open(CONFIG.log_dir / "equity_history.jsonl", "a") as f:
-            f.write(json.dumps(record) + "\n")
+    _append_line(CONFIG.log_dir / "equity_history.jsonl", json.dumps(record))
 
 
 def log_screening(ticker: str, compliant: bool, reasons: list[str], data_gaps: list[str]) -> None:
