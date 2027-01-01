@@ -1,0 +1,29 @@
+name: Bot alive
+
+# Runs on GitHub, not PythonAnywhere, so it still fires when the bot's host is
+# down or unpaid. A failed run makes GitHub email the repo owner.
+on:
+  schedule:
+    - cron: "0 3 * * *"  # 07:00 Dubai, after the 21:30 UTC nightly run
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Was last night's run recorded?
+        run: |
+          python3 - <<'EOF'
+          import json, sys
+          from datetime import datetime, timedelta, timezone
+
+          with open("data/dashboard_snapshot.json") as f:
+              last = max(p["date"] for p in json.load(f)["equity_history"])
+          yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+          print("last recorded run:", last)
+          if last < yesterday:
+              sys.exit("No run recorded for last night: the bot did not run, or could not "
+                       "upload its record. Check the Tasks page on PythonAnywhere.")
+          EOF

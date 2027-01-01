@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from halal_bot.config import ROOT_DIR
+from halal_bot.logging_utils import log_event
 from halal_bot.screening.watchlist import Instrument
 
 SNAPSHOT_PATH = ROOT_DIR / "data" / "tipranks_snapshot.json"
@@ -89,9 +90,13 @@ def load_snapshot(path: Path = SNAPSHOT_PATH, max_age_days: int = 35) -> dict | 
     as current)."""
     if not path.exists():
         return None
-    with open(path) as f:
-        payload = json.load(f)
-    fetched_at = datetime.fromisoformat(payload["fetched_at"])
+    try:
+        with open(path) as f:
+            payload = json.load(f)
+        fetched_at = datetime.fromisoformat(payload["fetched_at"])
+    except (ValueError, KeyError, TypeError) as e:
+        log_event("bad_tipranks_snapshot", str(e))  # e.g. half-written: no data beats a dead run
+        return None
     age_days = (datetime.now(timezone.utc) - fetched_at).days
     if age_days > max_age_days:
         return None

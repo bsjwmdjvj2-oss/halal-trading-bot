@@ -117,6 +117,10 @@ def screen_instrument(instrument: Instrument, fundamentals: Fundamentals | None 
         screened = False  # would pass, but the impure-income check never ran
         reasons = ["Income statement not obtained -- impure-income check not run"]
         compliant = False
+    elif compliant and not {"debt_ratio", "cash_securities_ratio"} <= ratios.keys():
+        screened = False  # would pass, but a required check never ran
+        reasons = ["Debt or cash figures not obtained -- check not run"]
+        compliant = False
     if ratio_checks_run == 0:
         # No ratio check could run at all — fail closed rather than let a
         # ticker with zero verified fundamentals data pass as "compliant".

@@ -35,6 +35,8 @@ from halal_bot.screening.watchlist import Instrument
 
 TODAY = datetime.now(timezone.utc).date()
 REAL_WATCHLIST = dr.load_watchlist
+REAL_TIPRANKS = {name: getattr(tr, name) for name in (
+    "load_snapshot", "smart_score_10_tickers", "analyst_buy_tickers", "ai_score_map", "price_target_upside_map")}
 
 
 def _stub_side_effects():
@@ -68,9 +70,10 @@ def state_with(universe, **kw):
 
 
 def run(state, positions=None, *, open_orders=(), entry=(), exit_=(), buy_rated=(),
-        fetch_raises=(), trades=(), during_fetch=None, watchlist=None, on_cancel=None):
+        fetch_raises=(), trades=(), during_fetch=None, watchlist=None, on_cancel=None, snapshot=None):
     """One live-mode run_once() with everything external faked. Returns
-    (orders, telegram_messages, saved_state)."""
+    (orders, telegram_messages, saved_state). `snapshot`: read this TipRanks
+    file with the real code instead of using buy_rated."""
     _stub_side_effects()
     positions = positions or {}
     orders, sent = [], []
@@ -121,6 +124,10 @@ def run(state, positions=None, *, open_orders=(), entry=(), exit_=(), buy_rated=
     tr.load_snapshot = lambda: {}
     tr.smart_score_10_tickers = tr.analyst_buy_tickers = lambda s: set(buy_rated)
     tr.ai_score_map = tr.price_target_upside_map = lambda s: {}
+    if snapshot:
+        for name, real in REAL_TIPRANKS.items():
+            setattr(tr, name, real)
+        tr.load_snapshot = lambda: REAL_TIPRANKS["load_snapshot"](snapshot)
 
     save_state(state)
     runner = dr.DailyRunner(live=True)
@@ -1118,6 +1125,311 @@ def test_cancel_waits_until_alpaca_confirms_it():
             except RuntimeError:
                 continue
             raise AssertionError(f"treated a {stuck} order as gone")
+
+
+def test_half_written_tipranks_snapshot_only_blocks_tipranks_buys():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "tipranks_snapshot.json"
+        tr.save_snapshot([tr.TipRanksList("top_smart_score", [{"ticker": "AAA", "smartScore": 10}])],
+                         path=path, consensus_ratings={"AAA": {"consensus": "Buy"}})
+        whole = path.read_text()
+
+        def night():
+            return run(state_with(["AAA", "BBB"]), {"BBB": pos(100, 140)}, snapshot=path)
+
+        assert night()[0] == [("sell", "BBB"), ("buy", "AAA")], "the intact file must lead to a buy"
+        real_log, tr.log_event = getattr(tr, "log_event", None), lambda *a, **k: None
+        try:
+            for torn in (whole[:len(whole) // 2], ""):
+                path.write_text(torn)
+                try:
+                    got = REAL_TIPRANKS["load_snapshot"](path)
+                except ValueError as e:
+                    raise AssertionError(f"load_snapshot raised on a torn file: {e}")
+                assert got is None, got
+                orders, sent, st = night()
+                assert orders == [("sell", "BBB")], orders
+                assert st.scaled_out_tickers == ["BBB"], "state not saved: the next run sells another 25%"
+                assert sent and "TipRanks" in sent[0], f"blocked bucket not reported: {sent}"
+        finally:
+            tr.log_event = real_log
+
+
+def _screen(**figures):
+    import dataclasses
+
+    stock = Instrument(ticker="AAA", name="AAA", sector="Technology", is_etf=False)
+    return screening.screen_instrument(stock, dataclasses.replace(_good("AAA"), **figures))
+
+
+def test_debt_or_cash_check_that_could_not_run_is_not_a_pass():
+    wrong = []
+    for missing in ("market_cap", "total_debt", "total_cash"):
+        r = _screen(**{missing: None})
+        if r.compliant or r.screened:
+            wrong.append(f"no {missing}: compliant={r.compliant} screened={r.screened}")
+    assert not wrong, "; ".join(wrong)
+
+
+def test_missing_figure_does_not_change_the_clear_verdicts():
+    r = _screen()
+    assert r.compliant and r.screened, r
+    for figures in ({"total_debt": 9e8, "total_cash": None}, {"total_cash": 9e8, "total_debt": None},
+                    {"interest_income": 5e7, "market_cap": None}):
+        r = _screen(**figures)
+        assert r.screened and not r.compliant, f"a failed ratio is a verdict, {figures}: {r}"
+
+
+class _Chat:
+    """The real bot application and its real update queue. Telegram's HTTP,
+    run_once, PythonAnywhere and git pull are fakes that only record."""
+
+    def __init__(self):
+        import threading
+
+        self.said, self.restarts, self.pulls = [], [], []
+        self.runs = self.finished = 0
+        self.crash = False
+        self.release = threading.Event()  # /invest keeps running until this is set
+
+    def run_once(self, live=False):
+        self.runs += 1
+        self.release.wait(timeout=20)
+        self.finished += 1
+        if self.crash:
+            raise RuntimeError("run crashed")
+        return "run summary"
+
+    async def telegram(self, url, method, request_data=None, **kw):
+        import json
+
+        params = request_data.parameters if request_data else {}
+        if params.get("text"):
+            self.said.append(params["text"])
+        result = True
+        if url.endswith("/getMe"):
+            result = {"id": 1, "is_bot": True, "first_name": "bot", "username": "testbot"}
+        elif url.endswith("/sendMessage"):
+            result = self.message(params["text"])
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    @staticmethod
+    def message(text):
+        return {"message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": text,
+                "entities": [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]}
+
+    def send(self, *texts):
+        """Queue messages without giving the bot a turn in between; "button" presses Restart."""
+        from telegram import Update
+
+        for text in texts:
+            user = {"id": 1, "is_bot": False, "first_name": "me"}
+            body = {"message": {**self.message(text), "from": user}}
+            if text == "button":
+                body = {"callback_query": {"id": "1", "from": user, "chat_instance": "1", "data": "restart",
+                                           "message": self.message("Pulled")}}
+            self.app.update_queue.put_nowait(Update.de_json({"update_id": 1, **body}, self.app.bot))
+
+    async def until(self, happened, seconds=1.0):
+        for _ in range(int(seconds / 0.01)):
+            if happened():
+                return True
+            await asyncio.sleep(0.01)
+        return happened()
+
+
+def chat(scenario):
+    """Runs `await scenario(chat)` against the started bot, fully offline."""
+    import dataclasses
+    from types import SimpleNamespace as NS
+    from unittest import mock
+    from telegram.request import HTTPXRequest
+    import halal_bot.telegram.pythonanywhere_client as pa
+
+    c = _Chat()
+
+    class FakePythonAnywhere:
+        def restart_task_matching(self, name):
+            c.restarts.append(name)
+            return NS(description="bot task", command=name)
+
+    async def pull(cwd=None):
+        c.pulls.append(1)
+        return True, "Already up to date."
+
+    async def http(self, **kw):
+        return await c.telegram(**kw)
+
+    async def session():
+        c.app = bot.build_application()
+        await c.app.initialize()
+        await c.app.start()
+        try:
+            await scenario(c)
+        finally:
+            c.release.set()
+            await c.app.stop()
+            await c.app.shutdown()
+
+    config = dataclasses.replace(bot.CONFIG, telegram=dataclasses.replace(
+        bot.CONFIG.telegram, bot_token="1:test", chat_id="1"))
+    with mock.patch.object(HTTPXRequest, "do_request", http), mock.patch.object(bot, "CONFIG", config), \
+            mock.patch.object(bot, "log_event", lambda *a, **k: None), mock.patch.object(bot, "run_git_pull", pull), \
+            mock.patch.object(pa, "PythonAnywhereClient", FakePythonAnywhere), \
+            mock.patch.object(dr, "run_once", c.run_once), \
+            mock.patch.dict(os.environ, {"LIVE_TRADING_ENABLED": "false"}), \
+            contextlib.redirect_stdout(io.StringIO()):
+        asyncio.run(session())
+    return c
+
+
+def test_pause_is_handled_while_invest_is_still_running():
+    save_state(LiveState())
+
+    async def scenario(c):
+        c.send("/invest")
+        assert await c.until(lambda: c.runs == 1), "the run never started"
+        c.send("/pause")
+        assert await c.until(lambda: load_state().trading_paused), "/pause waited for /invest to finish"
+        assert await c.until(lambda: any("paused" in t for t in c.said)), c.said
+        assert c.finished == 0
+        c.release.set()
+        assert await c.until(lambda: "run summary" in c.said), f"the run's result was lost: {c.said}"
+
+    chat(scenario)
+
+
+def _refused_during_a_run(command):
+    async def scenario(c):
+        c.send("/invest")
+        assert await c.until(lambda: c.runs == 1 and c.said), "the run never started"
+        before = len(c.said)
+        c.send(command)
+        assert await c.until(lambda: len(c.said) > before), f"{command}: no answer while /invest was running"
+        assert c.finished == 0
+        c.release.set()
+        assert await c.until(lambda: "run summary" in c.said), c.said
+
+    c = chat(scenario)  # the bot has now handled everything it was sent
+    assert c.restarts == [] and c.pulls == [], f"{command} went ahead: restarts={c.restarts} pulls={c.pulls}"
+
+
+def test_restart_is_refused_while_invest_is_running():
+    _refused_during_a_run("/restart")
+
+
+def test_restart_button_is_refused_while_invest_is_running():
+    _refused_during_a_run("button")
+
+
+def test_update_is_refused_while_invest_is_running():
+    _refused_during_a_run("/update")
+
+
+def test_restart_sent_right_behind_invest_is_refused_too():
+    """Both arrive in one batch: /restart must not slip in before the run is marked as started."""
+    async def scenario(c):
+        c.send("/invest", "/restart", "/update")
+        assert await c.until(lambda: c.runs == 1), "the run never started"
+        await c.until(lambda: len(c.said) >= 3)  # run started + two refusals
+
+    c = chat(scenario)
+    assert c.restarts == [] and c.pulls == [], f"went ahead: restarts={c.restarts} pulls={c.pulls}"
+
+
+def test_second_invest_during_a_run_is_refused():
+    async def scenario(c):
+        c.send("/invest")
+        assert await c.until(lambda: c.runs == 1), "the run never started"
+        c.send("/invest")
+        assert await c.until(lambda: any("Already running" in t for t in c.said)), \
+            "second /invest not answered during the run"
+
+    assert chat(scenario).runs == 1
+
+
+def test_restart_and_update_work_when_no_run_is_in_progress():
+    async def scenario(c):
+        async def all_work():
+            c.restarts.clear()
+            c.pulls.clear()
+            c.send("/restart", "button", "/update")
+            assert await c.until(lambda: len(c.restarts) == 2 and c.pulls), (c.restarts, c.pulls, c.said)
+
+        await all_work()
+        c.release.set()
+        for c.crash, answer in ((False, "run summary"), (True, "run crashed")):  # a crash must not block them for ever
+            c.send("/invest")
+            assert await c.until(lambda: any(answer in t for t in c.said)), c.said
+            await asyncio.sleep(0.05)  # let the handler return
+            await all_work()
+
+    from unittest import mock
+    with mock.patch.object(bot, "RESTART_GRACE_SECONDS", 0, create=True):  # the fake restart kills nothing
+        chat(scenario)
+
+
+def test_pause_is_not_held_up_by_other_slow_commands():
+    import threading
+    from types import SimpleNamespace as NS
+    from unittest import mock
+    import halal_bot.broker.alpaca_client as ac
+    import halal_bot.research.dca_calculator as dca
+    import halal_bot.research.holdings_news as news
+    import halal_bot.screening.report as report
+
+    for command, module, name, result in (("/dca 500", dca, "pick_candidates", ([], 0)),
+                                          ("/screening", report, "load_latest_screening", None),
+                                          ("/holdings_news", news, "holdings_news_text", "news")):
+        save_state(LiveState(compliant_universe=["AAA"]))
+        release, done = threading.Event(), threading.Event()
+
+        def slow(*a, **k):
+            release.wait(timeout=1.5)
+            done.set()
+            return result
+
+        async def scenario(c):
+            c.send(command, "/pause")
+            assert await c.until(lambda: load_state().trading_paused, 3), f"{command}: /pause never handled"
+            assert not done.is_set(), f"/pause waited for {command}"
+            release.set()
+
+        broker = NS(get_account_snapshot=lambda: NS(positions={}))
+        with mock.patch.object(module, name, slow), mock.patch.object(tr, "load_snapshot", lambda: None), \
+                mock.patch.object(ac, "AlpacaClient", lambda: broker):
+            chat(scenario)
+
+
+def test_invest_is_refused_right_after_a_restart_request():
+    """The restart takes a moment to kill the bot; a run started now would die mid-order."""
+    async def scenario(c):
+        c.send("/restart", "/invest")
+        assert await c.until(lambda: any("just requested" in t for t in c.said)), c.said
+
+    c = chat(scenario)
+    assert c.restarts and c.runs == 0, (c.restarts, c.runs)
+
+
+def test_snapshot_is_still_built_when_the_spy_download_fails():
+    import dataclasses
+    from unittest import mock
+    import halal_bot.data.prices as prices
+    import halal_bot.live.dashboard_data as dd
+
+    class Client:
+        def get_account_snapshot(self):
+            return AccountSnapshot(equity=300.0, cash=100.0, positions={})
+
+    def rate_limited(*a, **k):
+        raise RuntimeError("Too Many Requests")
+
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(dd, "AlpacaClient", Client), \
+            mock.patch.object(dd, "CONFIG", dataclasses.replace(dd.CONFIG, log_dir=Path(tmp))), \
+            mock.patch.object(dd, "log_event", lambda *a, **k: None, create=True), \
+            mock.patch.object(prices, "fetch_history", rate_limited):
+        data = dd.build_dashboard_snapshot()
+    assert data["equity"] == 300.0 and data["spy_history"] == [], data
 
 
 def main() -> int:

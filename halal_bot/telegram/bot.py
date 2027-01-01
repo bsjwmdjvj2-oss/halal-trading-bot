@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 
 from halal_bot.config import CONFIG
 from halal_bot.live.state_store import load_state, set_paused
@@ -33,6 +34,7 @@ class TradingStateFlag:
 
 
 TRADING_STATE = TradingStateFlag()
+RESTART_GRACE_SECONDS = 120  # PythonAnywhere kills this process some time after a restart request
 
 
 def default_status_fn() -> str:
@@ -160,6 +162,16 @@ def build_application(portfolio_status_fn=None):
         TRADING_STATE.resume()
         await update.message.reply_text("▶️ Trading resumed.")
 
+    invest_lock = asyncio.Lock()
+    restart_requested_at = float("-inf")
+
+    async def _run_in_progress(message) -> bool:
+        """A restart would kill a running /invest mid-order; /update would swap its code."""
+        if invest_lock.locked():
+            await message.reply_text("⏳ /invest is still running — try again once it finishes.")
+            return True
+        return False
+
     async def _restart(message) -> None:
         """Restarts the Always-on Task running THIS bot process, via
         PythonAnywhere's API -- for picking up a `git pull` deploy without
@@ -175,6 +187,8 @@ def build_application(portfolio_status_fn=None):
             await message.reply_text(f"⚠️ CONFIG ERROR: {e}")
             return
         await message.reply_text("🔄 Restarting the bot's Always-on Task...")
+        nonlocal restart_requested_at
+        restart_requested_at = time.monotonic()
         try:
             task = client.restart_task_matching("run_telegram_bot.py")
         except PythonAnywhereAPIError as e:
@@ -190,7 +204,7 @@ def build_application(portfolio_status_fn=None):
 
     async def restart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print("[telegram] /restart received")
-        if not _authorized(update):
+        if not _authorized(update) or await _run_in_progress(update.message):
             return
         await _restart(update.message)
 
@@ -200,6 +214,8 @@ def build_application(portfolio_status_fn=None):
             return
         query = update.callback_query
         await query.answer()
+        if await _run_in_progress(query.message):
+            return  # the button stays, to tap again later
         await query.edit_message_reply_markup(reply_markup=None)  # no double-tap
         await _restart(query.message)
 
@@ -228,7 +244,7 @@ def build_application(portfolio_status_fn=None):
         code only takes effect after a restart, so a pull that actually
         changed something offers a restart button."""
         print("[telegram] /update received")
-        if not _authorized(update):
+        if not _authorized(update) or await _run_in_progress(update.message):
             return
         await update.message.reply_text("⬇️ Pulling latest code...")
         ok, output = await run_git_pull()
@@ -245,22 +261,21 @@ def build_application(portfolio_status_fn=None):
                 ),
             )
 
-    invest_lock = asyncio.Lock()
-
     async def invest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         """On-demand trigger for the exact same run_once() the scheduled
         daily job calls — same signal generation, same risk/position-sizing/
         sector-cap/halal-screen checks, same LIVE_TRADING_ENABLED gate. This
         is a different *trigger* for that one code path, not a different or
         looser way to buy: it doesn't bypass any of the existing checks, and
-        the double-buy guard (open orders checked before every entry) is the
-        same protection that already covers two overlapping runs, so this is
-        safe to invoke even while the scheduled run is close to firing."""
+        daily_runner's run lock keeps it from overlapping the scheduled run."""
         print("[telegram] /invest received")
         if not _authorized(update):
             return
         if invest_lock.locked():
             await update.message.reply_text("⏳ Already running — try again once it finishes.")
+            return
+        if time.monotonic() - restart_requested_at < RESTART_GRACE_SECONDS:
+            await update.message.reply_text("⏳ A restart was just requested — send /invest again in 2 minutes.")
             return
 
         async with invest_lock:
@@ -295,6 +310,12 @@ def build_application(portfolio_status_fn=None):
             if not live:
                 for i in range(0, len(summary), 4000):
                     await update.message.reply_text(summary[i:i + 4000])
+
+    async def start_invest(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        # Messages are handled one at a time, so the run goes in the background to keep
+        # /pause usable. sleep(0) lets it take invest_lock before the next message is read.
+        context.application.create_task(invest_cmd(update, context), update=update)
+        await asyncio.sleep(0)
 
     dca_lock = asyncio.Lock()
 
@@ -389,20 +410,24 @@ def build_application(portfolio_status_fn=None):
             return
         from halal_bot.screening.report import load_latest_screening, render_text as render_screening
 
-        text = render_screening(load_latest_screening())
+        def _build() -> str:
+            text = render_screening(load_latest_screening())
 
-        # TipRanks section, if a snapshot exists (see tipranks_context's module
-        # docstring: TipRanks is only reachable via a chat-session MCP
-        # connection, so this reads whatever was last pulled there, not a
-        # live call -- silently omitted when there's no snapshot yet.
-        from halal_bot.research.tipranks_context import format_telegram_screening, load_snapshot
-        from halal_bot.screening.watchlist import load_watchlist
+            # TipRanks section, if a snapshot exists (see tipranks_context's module
+            # docstring: TipRanks is only reachable via a chat-session MCP
+            # connection, so this reads whatever was last pulled there, not a
+            # live call -- silently omitted when there's no snapshot yet.
+            from halal_bot.research.tipranks_context import format_telegram_screening, load_snapshot
+            from halal_bot.screening.watchlist import load_watchlist
 
-        snapshot = load_snapshot()
-        if snapshot is not None:
-            tipranks_text = format_telegram_screening(snapshot, load_watchlist())
-            if tipranks_text:
-                text = text + "\n\n" + tipranks_text
+            snapshot = load_snapshot()
+            if snapshot is not None:
+                tipranks_text = format_telegram_screening(snapshot, load_watchlist())
+                if tipranks_text:
+                    text = text + "\n\n" + tipranks_text
+            return text
+
+        text = await asyncio.to_thread(_build)
 
         # Telegram caps messages at 4096 chars — the compliant-ticker list can
         # approach that with a large watchlist, so split rather than truncate.
@@ -457,14 +482,14 @@ def build_application(portfolio_status_fn=None):
         .build()
     )
     application.add_handler(CommandHandler("status", status_cmd))
-    application.add_handler(CommandHandler("invest", invest_cmd))
-    application.add_handler(CommandHandler("dca", dca_cmd))
+    application.add_handler(CommandHandler("invest", start_invest))
+    application.add_handler(CommandHandler("dca", dca_cmd, block=False))
     application.add_handler(CommandHandler("dashboard", dashboard_cmd))
-    application.add_handler(CommandHandler("screening", screening_cmd))
+    application.add_handler(CommandHandler("screening", screening_cmd, block=False))
     application.add_handler(CommandHandler("news", news_cmd))
     application.add_handler(CommandHandler("pause", pause_cmd))
     application.add_handler(CommandHandler("resume", resume_cmd))
-    application.add_handler(CommandHandler("holdings_news", holdings_news_cmd))
+    application.add_handler(CommandHandler("holdings_news", holdings_news_cmd, block=False))
     application.add_handler(CommandHandler("update", update_cmd))
     application.add_handler(CommandHandler("restart", restart_cmd))
     application.add_handler(CallbackQueryHandler(restart_button, pattern="^restart$"))

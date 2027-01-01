@@ -13,6 +13,7 @@ from pathlib import Path
 from halal_bot.broker.alpaca_client import AlpacaClient
 from halal_bot.config import CONFIG
 from halal_bot.dashboard.data import read_jsonl
+from halal_bot.logging_utils import log_event
 
 
 def _reconcile_with_alpaca_history(trades: list[dict], client: AlpacaClient) -> list[dict]:
@@ -87,11 +88,13 @@ def build_dashboard_snapshot() -> dict:
 
     # use_cache=False: the on-disk price cache never expires, so the cached
     # SPY series stayed frozen at the day it was first fetched.
-    spy = fetch_history("SPY", period_years=1, use_cache=False)
-    spy_history = (
-        [{"date": str(d.date()), "close": round(float(c), 4)} for d, c in spy["Close"].items()]
-        if not spy.empty else []
-    )
+    spy_history = []
+    try:
+        spy = fetch_history("SPY", period_years=1, use_cache=False)
+        if not spy.empty:
+            spy_history = [{"date": str(d.date()), "close": round(float(c), 4)} for d, c in spy["Close"].items()]
+    except Exception as e:  # the run record must still upload: bot-alive.yml reads it
+        log_event("spy_history_failed", str(e))
 
     return {
         "equity": account.equity,
