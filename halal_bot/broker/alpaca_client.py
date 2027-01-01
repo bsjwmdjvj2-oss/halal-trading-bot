@@ -82,7 +82,7 @@ class AlpacaClient:
         )
 
     def get_open_orders(self) -> list[dict]:
-        """Currently open (unfilled) orders: ticker, side, and what is still to
+        """Currently open (unfilled) orders: id, ticker, side, type, and what is still to
         fill -- `qty` shares, or `notional` dollars for a dollar-sized order.
 
         A market order shows up here immediately on submission — well before
@@ -98,8 +98,10 @@ class AlpacaClient:
         orders = self._client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500))
         return [
             {
+                "id": str(o.id),
                 "ticker": o.symbol,
                 "side": o.side.value,
+                "type": o.type.value if o.type else None,
                 "qty": float(o.qty) - float(o.filled_qty or 0) if o.qty else None,
                 "notional": float(o.notional) if o.notional else None,
                 "limit_price": float(o.limit_price) if o.limit_price else None,
@@ -171,6 +173,22 @@ class AlpacaClient:
             self._client._retry_codes = retry_codes
         log_event("order_submitted", f"{side} {qty} {ticker}", order_id=str(order.id))
         return str(order.id)
+
+    def cancel_order(self, order_id: str) -> str:
+        """Cancels an order, waits until it is over, so its shares are free, and
+        returns its final status. It may have filled instead: re-read the
+        position afterwards. Raises if the order is still alive."""
+        refused = None
+        try:
+            self._client.cancel_order_by_id(order_id)
+        except Exception as e:  # e.g. it just filled -- its status decides
+            refused = e
+        for _ in range(10):
+            status = self._client.get_order_by_id(order_id).status.value
+            if status in ("canceled", "filled", "expired", "rejected"):
+                return status
+            time.sleep(1)
+        raise RuntimeError(f"order is still {status}" + (f" ({refused})" if refused else ""))
 
     def _find_order(self, client_order_id: str):
         """The order if Alpaca has it and it is live or (partly) filled, else None."""

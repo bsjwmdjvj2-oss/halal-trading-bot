@@ -330,17 +330,23 @@ class DailyRunner:
         for ticker in list(portfolio.positions):
             if ticker not in latest_price:
                 continue
-            if ticker in open_order_symbols:
-                continue
             price = latest_price[ticker]
             pos = portfolio.positions[ticker]
             decision = check_exit_risk(pos, price)
+            shares = pos.shares
+            if ticker in open_order_symbols:
+                if decision.action != "stop_loss":
+                    continue  # only a stop-loss may override an open order
+                shares = self._free_for_stop_loss(
+                    client, ticker, shares, price, [o for o in open_orders if o["ticker"] == ticker])
+                if shares <= 0:
+                    continue
 
             if decision.action == "stop_loss":
-                pnl = (price - pos.entry_price) * pos.shares
-                if self._submit_and_log(client, ticker, "sell", pos.shares, price, decision.reason,
+                pnl = (price - pos.entry_price) * shares
+                if self._submit_and_log(client, ticker, "sell", shares, price, decision.reason,
                                          account.equity, category="stop_loss", pnl=pnl):
-                    portfolio.apply_sell(ticker, pos.shares, price)
+                    portfolio.apply_sell(ticker, shares, price)
                     state.scaled_out_tickers = [t for t in state.scaled_out_tickers if t != ticker]
                     closed_this_run.add(ticker)
                 continue
@@ -578,6 +584,40 @@ class DailyRunner:
         "signal_exit": ("🔵", "SIGNAL EXIT SELL"),
         "rebalance_trim": ("⚖️", "REBALANCE TRIM"),
     }
+
+    def _free_for_stop_loss(self, client: AlpacaClient, ticker: str, held: float, price: float,
+                             orders: list[dict]) -> float:
+        """Shares a stop-loss can sell although `ticker` has open orders. Market
+        sells (this bot's own, waiting for the open) already do its job and are
+        left alone; any other order ties up the shares or gets the sale refused,
+        so it is cancelled."""
+        selling, blocking = 0.0, []
+        for o in orders:
+            if o["side"] == "sell" and o["type"] == "market":
+                selling += o["qty"] or (o["notional"] or 0.0) / price
+            else:
+                blocking.append(o)
+        free = round(held - selling, 9)  # Alpaca's share precision
+        if free <= 0 or not blocking:
+            return free
+        try:
+            for o in blocking:
+                filled = client.cancel_order(o["id"]) == "filled"
+                size = f"{o['qty']:g} shares" if o["qty"] else f"${o['notional'] or 0:,.2f}"
+                limit = f", limit ${o['limit_price']:,.2f}" if o["limit_price"] else ""
+                order = f"open {o['type']} {o['side']} order on {ticker} ({size}{limit})"
+                self._note(f"ℹ️ The {order} filled before it could be cancelled." if filled
+                           else f"🚫 Cancelled the {order}: it blocked the stop-loss.")
+                log_event("blocking_order_cleared", ticker, order=o, filled=filled)
+            # It may have filled, wholly or partly, before the cancel took effect.
+            position = client.get_account_snapshot().positions.get(ticker)
+        except Exception as e:  # must not stop the other stop-losses
+            log_event("stop_loss_blocked", f"{ticker}: {e}")
+            self._note(f"🛑 STOP-LOSS BLOCKED for {ticker}: could not finish clearing its open orders ({e}). "
+                       f"Nothing was sold, and an order may already be cancelled. Will retry next run. "
+                       f"Check Alpaca now.")
+            return 0.0
+        return round(position["qty"] - selling, 9) if position else 0.0
 
     def _submit_and_log(self, client: AlpacaClient, ticker: str, side: str, shares: float,
                          price: float, reason: str, equity: float, category: str,

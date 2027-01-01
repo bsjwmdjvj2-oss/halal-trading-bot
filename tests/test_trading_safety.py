@@ -52,8 +52,12 @@ def trade(ticker, days_ago, category="stop_loss", dry_run=False):
             "action": "sell", "category": category, "dry_run": dry_run}
 
 
-def pending(ticker, side="buy", qty=None, notional=None, limit_price=None):
-    return {"ticker": ticker, "side": side, "qty": qty, "notional": notional, "limit_price": limit_price}
+def pending(ticker, side="buy", qty=None, notional=None, limit_price=None, type="market", id="o1"):
+    return {"id": id, "ticker": ticker, "side": side, "type": type, "qty": qty, "notional": notional,
+            "limit_price": limit_price}
+
+
+QUANTITIES = {}  # ticker -> shares in the last run()'s order
 
 
 def state_with(universe, **kw):
@@ -64,12 +68,13 @@ def state_with(universe, **kw):
 
 
 def run(state, positions=None, *, open_orders=(), entry=(), exit_=(), buy_rated=(),
-        fetch_raises=(), trades=(), during_fetch=None, watchlist=None):
+        fetch_raises=(), trades=(), during_fetch=None, watchlist=None, on_cancel=None):
     """One live-mode run_once() with everything external faked. Returns
     (orders, telegram_messages, saved_state)."""
     _stub_side_effects()
     positions = positions or {}
     orders, sent = [], []
+    QUANTITIES.clear()
 
     class FakeAlpaca:
         def get_account_snapshot(self):
@@ -81,6 +86,11 @@ def run(state, positions=None, *, open_orders=(), entry=(), exit_=(), buy_rated=
 
         def submit_market_order(self, ticker, qty, side):
             orders.append((side, ticker))
+            QUANTITIES[ticker] = qty
+
+        def cancel_order(self, order_id):
+            orders.append(("cancel", order_id))
+            return on_cancel(positions) if on_cancel else "canceled"
 
     def price_of(ticker):
         p = positions.get(ticker)
@@ -754,12 +764,13 @@ def test_open_orders_come_from_alpaca_with_their_unfilled_part():
     from halal_bot.broker.alpaca_client import AlpacaClient
 
     def order(symbol, side, qty, filled, notional=None, limit=None):
-        return NS(symbol=symbol, side=NS(value=side), qty=qty, filled_qty=filled, notional=notional, limit_price=limit)
+        return NS(id="o1", type=NS(value="limit" if limit else "market"), symbol=symbol, side=NS(value=side),
+                  qty=qty, filled_qty=filled, notional=notional, limit_price=limit)
 
     client = AlpacaClient.__new__(AlpacaClient)  # no keys, no network
     client._client = NS(get_orders=lambda filter: [order("AAA", "buy", "2", "0.5", limit="10"),
                                                    order("BBB", "buy", None, "0", notional="25")])
-    assert client.get_open_orders() == [pending("AAA", qty=1.5, limit_price=10.0), pending("BBB", notional=25.0)]
+    assert client.get_open_orders() == [pending("AAA", qty=1.5, limit_price=10.0, type="limit"), pending("BBB", notional=25.0)]
 
 
 def _run_with_failing_orders(error):
@@ -1015,6 +1026,98 @@ def test_unconfirmed_profit_take_is_not_repeated():
 def test_unconfirmed_buy_is_not_recorded_as_bought():
     tried, logged, _, _ = _run_with_unknown_orders(state_with(["AAA"]), {}, buy_rated=("AAA",), entry=("AAA",))
     assert tried == [("buy", "AAA")] and logged == [], (tried, logged)
+
+
+def _limit(ticker, side, qty=0.5, **kw):
+    return pending(ticker, side=side, qty=qty, limit_price=200.0, type="limit", **kw)
+
+
+def test_stop_loss_cancels_an_order_in_its_way_and_sells():
+    for side in ("sell", "buy"):  # a take-profit holds the shares; an opposite buy gets the sale refused
+        orders, sent, _ = run(state_with(["AAA"]), {"AAA": pos(100, 60)}, open_orders=[_limit("AAA", side)])
+        assert orders == [("cancel", "o1"), ("sell", "AAA")], f"open {side} order: {orders}"
+        assert QUANTITIES["AAA"] == 0.5
+        assert "Cancelled" in sent[0] and "AAA" in sent[0], sent[0]
+
+
+def test_open_order_is_left_alone_without_a_stop_loss():
+    for price in (90, 140):  # small loss; profit-take
+        orders, _, _ = run(state_with(["AAA"]), {"AAA": pos(100, price)}, open_orders=[_limit("AAA", "sell")])
+        assert orders == [], f"touched an order at ${price}: {orders}"
+
+
+def test_stop_loss_does_not_repeat_its_own_waiting_sale():
+    """Weekend run: Friday's stop-loss sale is still waiting for the market to open."""
+    waiting = pending("AAA", side="sell", qty=0.5)
+    orders, _, _ = run(state_with(["AAA"]), {"AAA": pos(100, 60)}, open_orders=[waiting])
+    assert orders == [], f"sold twice: {orders}"
+    orders, _, _ = run(state_with(["AAA"]), {"AAA": pos(100, 60)}, open_orders=[waiting, _limit("AAA", "buy", id="o2")])
+    assert orders == [], f"everything is already being sold: {orders}"
+
+
+def test_stop_loss_sells_only_what_is_not_already_being_sold():
+    trim = pending("AAA", side="sell", qty=0.2)
+    orders, _, _ = run(state_with(["AAA"]), {"AAA": pos(100, 60)}, open_orders=[trim])
+    assert orders == [("sell", "AAA")] and QUANTITIES["AAA"] == 0.3, (orders, QUANTITIES)
+    dollars = pending("AAA", side="sell", notional=12.0)  # $12 at $60 a share
+    run(state_with(["AAA"]), {"AAA": pos(100, 60)}, open_orders=[dollars])
+    assert QUANTITIES["AAA"] == 0.3, QUANTITIES
+
+
+def test_order_that_fills_while_being_cancelled_is_not_sold_again():
+    orders, sent, _ = run(state_with(["AAA", "BBB"]), {"AAA": pos(100, 60), "BBB": pos(100, 60)},
+                          open_orders=[_limit("AAA", "sell")], on_cancel=lambda held: held.pop("AAA") and "filled")
+    assert orders == [("cancel", "o1"), ("sell", "BBB")], f"sold shares no longer held: {orders}"
+    assert "filled before" in sent[0] and "Cancelled" not in sent[0], f"untrue report: {sent[0]}"
+
+    def part_sold(held):
+        held["AAA"] = pos(100, 60, qty=0.1)
+        return "canceled"
+
+    run(state_with(["AAA"]), {"AAA": pos(100, 60)}, open_orders=[_limit("AAA", "sell")], on_cancel=part_sold)
+    assert QUANTITIES["AAA"] == 0.1, QUANTITIES
+
+
+def test_failed_cancel_is_reported_and_other_stop_losses_still_run():
+    def refuse(held):
+        raise RuntimeError("order is still open")
+
+    orders, sent, _ = run(state_with(["AAA", "BBB"]), {"AAA": pos(100, 60), "BBB": pos(100, 60)},
+                          open_orders=[_limit("AAA", "sell")], on_cancel=refuse)
+    assert orders == [("cancel", "o1"), ("sell", "BBB")], orders
+    assert "STOP-LOSS BLOCKED" in sent[0] and "AAA" in sent[0], sent[0]
+    assert "may already be cancelled" in sent[0], "the order may be gone, leaving no protection"
+
+
+def test_cancel_waits_until_alpaca_confirms_it():
+    from types import SimpleNamespace as NS
+
+    with _quiet_broker() as ac:
+        def cancel(*statuses, error=None):
+            seen, asked = iter(statuses), []
+            last = [None]
+
+            def status(order_id):
+                last[0] = next(seen, last[0])
+                asked.append(order_id)
+                return NS(status=NS(value=last[0]))
+
+            def request(order_id):
+                if error:
+                    raise error
+
+            client = ac.AlpacaClient.__new__(ac.AlpacaClient)
+            client._client = NS(cancel_order_by_id=request, get_order_by_id=status)
+            return client.cancel_order("o1"), len(asked)
+
+        assert cancel("pending_cancel", "canceled") == ("canceled", 2), "returned before the cancel was final"
+        assert cancel("filled", error=RuntimeError("422 already filled")) == ("filled", 1)
+        for stuck in ("pending_cancel", "replaced"):  # a replaced order lives on as a new one
+            try:
+                cancel(stuck)
+            except RuntimeError:
+                continue
+            raise AssertionError(f"treated a {stuck} order as gone")
 
 
 def main() -> int:
