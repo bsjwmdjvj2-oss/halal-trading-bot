@@ -26,6 +26,8 @@ from halal_bot.live.state_store import LiveState, save_state
 class FakeAlpacaClient:
     """Stands in for a real Alpaca connection — one existing position, some cash."""
 
+    aapl_market_value = 2_500.0  # Alpaca's own mark for the held position
+
     def __init__(self):
         pass
 
@@ -34,7 +36,7 @@ class FakeAlpacaClient:
             equity=20_000.0,
             cash=15_000.0,
             positions={
-                "AAPL": {"qty": 10.0, "avg_entry_price": 150.0, "market_value": 2_500.0},
+                "AAPL": {"qty": 10.0, "avg_entry_price": 150.0, "market_value": self.aapl_market_value},
             },
         )
 
@@ -87,13 +89,17 @@ def test_short_history_ticker_does_not_crash_the_run() -> None:
     real_fetch = daily_runner.fetch_history
 
     def flaky_fetch(ticker, period_years, use_cache=True):
-        if ticker == "AAPL":  # the held position: Yahoo returned only 10 rows, at a price far below entry
+        if ticker == "AAPL":  # the held position: Yahoo returned only 10 rows
             idx = pd.date_range(end="2026-12-01", periods=10, freq="B")
             return pd.DataFrame({"Open": 100.0, "High": 100.0, "Low": 100.0, "Close": 100.0,
                                  "Volume": 1_000_000.0}, index=idx)
         return real_fetch(ticker, period_years, use_cache)
 
-    summary = run_dry(flaky_fetch)
+    FakeAlpacaClient.aapl_market_value = 1_000.0  # $100 a share, far below the $150 entry
+    try:
+        summary = run_dry(flaky_fetch)
+    finally:
+        FakeAlpacaClient.aapl_market_value = 2_500.0
     assert "unusable price data" in summary and "AAPL" in summary, summary
     assert "STOP" in summary.upper(), (
         "held ticker with bad signal data must still be priced so stop-loss protects it:\n" + summary

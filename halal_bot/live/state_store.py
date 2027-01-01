@@ -14,12 +14,16 @@ persistent filesystem.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from halal_bot.config import ROOT_DIR
+from halal_bot.logging_utils import log_event
 
 STATE_PATH = ROOT_DIR / "data" / "live_state.json"
 
@@ -57,7 +61,56 @@ def save_state(state: LiveState) -> None:
         tmp_path.replace(STATE_PATH)  # atomic on POSIX — avoids a torn read mid-write
 
 
+@contextlib.contextmanager
+def _file_lock(suffix: str, wait_seconds: float):
+    """The nightly job and the Telegram bot are separate processes, so _lock
+    (threads only) can't keep them apart. Yields whether the lock was obtained;
+    it is released when the file closes, also if the process dies."""
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        handle = open(STATE_PATH.with_suffix(suffix), "w")
+    except OSError as e:  # must not stop a run before its stop-losses
+        log_event("state_lock_unavailable", f"{suffix}: {e}")
+        yield False
+        return
+    with handle:
+        deadline = time.monotonic() + wait_seconds
+        locked = False
+        while not locked:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as e:
+                # Only "someone else holds it" is worth waiting for.
+                if not isinstance(e, BlockingIOError) or time.monotonic() >= deadline:
+                    log_event("state_lock_unavailable", f"{suffix}: {e}")
+                    break
+                time.sleep(0.1)
+        yield locked
+
+
+def _between_processes():
+    """Guards one read-modify-write of the state. Callers go ahead without the
+    lock if they must: /pause and the run's save matter more."""
+    return _file_lock(".lock", 5)
+
+
+def exclusive_run(wait_seconds: float):
+    """Held for a whole live run, so /invest and the nightly job take turns and
+    the second one sees the first one's orders."""
+    return _file_lock(".run.lock", wait_seconds)
+
+
+def save_run_state(state: LiveState) -> None:
+    """The daily run's save. The pause flag belongs to /pause and /resume, which
+    can arrive while the run is working, so keep whatever is on disk now."""
+    with _between_processes():
+        state.trading_paused = load_state().trading_paused
+        save_state(state)
+
+
 def set_paused(paused: bool) -> None:
-    state = load_state()
-    state.trading_paused = paused
-    save_state(state)
+    with _between_processes():
+        state = load_state()
+        state.trading_paused = paused
+        save_state(state)

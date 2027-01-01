@@ -15,10 +15,25 @@ local position state between runs.
 """
 from __future__ import annotations
 
+import time
+import uuid
 from dataclasses import dataclass
+from functools import partial
 
 from halal_bot.config import CONFIG
 from halal_bot.logging_utils import log_event
+
+
+REQUEST_TIMEOUT_SECONDS = 30
+
+
+def is_refusal(error: Exception) -> bool:
+    """Alpaca answered "no" (4xx), as opposed to no answer or a server error."""
+    return 400 <= (getattr(error, "status_code", None) or 0) < 500
+
+
+class OrderOutcomeUnknown(RuntimeError):
+    """An order was sent, but neither the reply nor a lookup says if it was placed."""
 
 
 class AlpacaNotConfiguredError(RuntimeError):
@@ -46,6 +61,9 @@ class AlpacaClient:
             CONFIG.alpaca.secret_key,
             paper="paper-api" in CONFIG.alpaca.base_url,
         )
+        # alpaca-py sets no timeout; a stalled connection would hold the run lock forever.
+        session = self._client._session
+        session.request = partial(session.request, timeout=REQUEST_TIMEOUT_SECONDS)
 
     def get_account_snapshot(self) -> AccountSnapshot:
         account = self._client.get_account()
@@ -57,14 +75,15 @@ class AlpacaClient:
                 p.symbol: {
                     "qty": float(p.qty),
                     "avg_entry_price": float(p.avg_entry_price),
-                    "market_value": float(p.market_value),
+                    "market_value": float(p.market_value or 0),  # None when Alpaca has no price (halted)
                 }
                 for p in positions
             },
         )
 
-    def get_open_order_symbols(self) -> set[str]:
-        """Symbols with a currently open (unfilled) order.
+    def get_open_orders(self) -> list[dict]:
+        """Currently open (unfilled) orders: id, ticker, side, type, and what is still to
+        fill -- `qty` shares, or `notional` dollars for a dollar-sized order.
 
         A market order shows up here immediately on submission — well before
         it fills and appears in get_account_snapshot().positions. Checking
@@ -76,8 +95,19 @@ class AlpacaClient:
         from alpaca.trading.enums import QueryOrderStatus
         from alpaca.trading.requests import GetOrdersRequest
 
-        orders = self._client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN))
-        return {o.symbol for o in orders}
+        orders = self._client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500))
+        return [
+            {
+                "id": str(o.id),
+                "ticker": o.symbol,
+                "side": o.side.value,
+                "type": o.type.value if o.type else None,
+                "qty": float(o.qty) - float(o.filled_qty or 0) if o.qty else None,
+                "notional": float(o.notional) if o.notional else None,
+                "limit_price": float(o.limit_price) if o.limit_price else None,
+            }
+            for o in orders
+        ]
 
     def get_filled_orders(self, after: str) -> list[dict]:
         """Real filled-order history straight from Alpaca (not this bot's own
@@ -112,20 +142,65 @@ class AlpacaClient:
         """side: 'buy' | 'sell'. qty may be fractional -- Alpaca accepts a
         fractional qty directly on market orders (time_in_force=DAY, already
         the case here; fractional orders can't use GTC or extended hours,
-        neither of which this bot uses). Returns the Alpaca order id."""
+        neither of which this bot uses). Returns the Alpaca order id.
+
+        If the reply is lost, the order is looked up by the id we gave it. Raises
+        OrderOutcomeUnknown if that fails too, else the original error when the
+        order was not placed."""
         from alpaca.trading.enums import OrderSide, TimeInForce
         from alpaca.trading.requests import MarketOrderRequest
 
-        order = self._client.submit_order(
-            MarketOrderRequest(
-                symbol=ticker,
-                qty=qty,
-                side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
-                time_in_force=TimeInForce.DAY,
-            )
+        request = MarketOrderRequest(
+            symbol=ticker,
+            qty=qty,
+            side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
+            time_in_force=TimeInForce.DAY,
+            client_order_id=str(uuid.uuid4()),
         )
+        # alpaca-py re-sends after a 504, but that order may already be placed.
+        # Only 429 (turned away unread) is safe to repeat.
+        retry_codes, self._client._retry_codes = self._client._retry_codes, [429]
+        try:
+            order = self._client.submit_order(request)
+        except Exception as e:
+            self._client._retry_codes = retry_codes
+            if is_refusal(e):
+                raise
+            order = self._find_order(request.client_order_id)
+            if order is None:
+                raise
+        finally:
+            self._client._retry_codes = retry_codes
         log_event("order_submitted", f"{side} {qty} {ticker}", order_id=str(order.id))
         return str(order.id)
+
+    def cancel_order(self, order_id: str) -> str:
+        """Cancels an order, waits until it is over, so its shares are free, and
+        returns its final status. It may have filled instead: re-read the
+        position afterwards. Raises if the order is still alive."""
+        refused = None
+        try:
+            self._client.cancel_order_by_id(order_id)
+        except Exception as e:  # e.g. it just filled -- its status decides
+            refused = e
+        for _ in range(10):
+            status = self._client.get_order_by_id(order_id).status.value
+            if status in ("canceled", "filled", "expired", "rejected"):
+                return status
+            time.sleep(1)
+        raise RuntimeError(f"order is still {status}" + (f" ({refused})" if refused else ""))
+
+    def _find_order(self, client_order_id: str):
+        """The order if Alpaca has it and it is live or (partly) filled, else None."""
+        time.sleep(2)  # let an order still on its way arrive
+        try:
+            order = self._client.get_order_by_client_id(client_order_id)
+        except Exception as e:
+            if getattr(e, "status_code", None) == 404:
+                return None
+            raise OrderOutcomeUnknown(f"no reply, and looking the order up failed: {e}") from e
+        dead = order.status.value in ("rejected", "canceled", "expired")
+        return None if dead and not float(order.filled_qty or 0) else order
 
     def reconcile_state(self, expected_positions: dict[str, float]) -> list[str]:
         """Compares expected {ticker: shares} against Alpaca's actual positions.

@@ -46,7 +46,8 @@ SUBMISSIONS = {
 
 def _rss(entries):
     items = "".join(
-        f"<item><title>{t}</title><pubDate>{d}</pubDate></item>" for t, d in entries
+        f"<item><title>{t}</title><pubDate>{d}</pubDate><description>{''.join(blurb)}</description></item>"
+        for t, d, *blurb in entries
     )
     return f"<?xml version='1.0'?><rss><channel>{items}</channel></rss>"
 
@@ -54,12 +55,15 @@ def _rss(entries):
 RSS = {
     "CSX": _rss([
         ("CSX hits new high", "Sat, 31 Oct 2026 08:00:00 +0000"),
+        ("Railroad bets on (AI) scheduling", "Sat, 31 Oct 2026 07:30:00 +0000", "What (CSX) plans"),
         ("Stocks rally as bond yields ease", "Sat, 31 Oct 2026 09:00:00 +0000"),  # in window, not about CSX
         ("Old CSX story", "Mon, 26 Oct 2026 08:00:00 +0000"),
     ]),
     "ECL": _rss([
         ("Ecolab beats on margins", "Sat, 31 Oct 2026 07:00:00 +0000"),          # no ticker; matches SEC name "ECOLAB"
         ("Restaurant industry honors leaders", "Sat, 31 Oct 2026 06:00:00 +0000"),  # in window, not about ECL
+        ("Is Carpenter (CRS) outpacing its peers?", "Sat, 31 Oct 2026 05:00:00 +0000",
+         "How Carpenter and Ecolab (ECL) have performed"),                        # another company's story
     ]),
 }
 
@@ -97,9 +101,11 @@ def test_happy_path():
     assert "📄 8-K · earnings results · Oct 31 01:30 UTC" in text, text
     assert "executive/director change (amendment)" in text, text   # ECL 8-K/A, 9.01 dropped
     assert "CSX hits new high" in text, text
+    assert "(AI) scheduling" in text, "an abbreviation in brackets is not another company"
     assert "Old CSX story" not in text, text                         # outside the window
     assert "Stocks rally" not in text and "Restaurant industry" not in text, text  # unrelated -> dropped
     assert "Ecolab beats on margins" in text, text                   # kept via company name from SEC
+    assert "Carpenter" not in text, text                             # headline names a different stock
     assert "executive/director change ·" not in text.split("CSX")[1].split("ECL")[0], text  # old CSX 8-K excluded
     assert "SPUS" not in text and "HLAL" not in text, text           # anchor ETFs skipped
     print("PASS: 8-Ks + headlines inside 24h, old items/other forms/anchor ETFs excluded")

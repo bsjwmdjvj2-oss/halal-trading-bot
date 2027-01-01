@@ -35,6 +35,7 @@ class ScreeningResult:
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     data_gaps: list[str] = field(default_factory=list)
+    screened: bool = True  # False = no data to judge, as opposed to judged non-compliant
 
 
 def _sector_exclusion_hit(instrument: Instrument, fundamentals: Fundamentals) -> str | None:
@@ -111,6 +112,11 @@ def screen_instrument(instrument: Instrument, fundamentals: Fundamentals | None 
         # an explicit data gap rather than silently passing or failing.
         data_gaps.append("impure_income_ratio (missing total_revenue or interest_income)")
 
+    screened = ratio_checks_run > 0
+    if compliant and not fundamentals.income_statement_obtained:
+        screened = False  # would pass, but the impure-income check never ran
+        reasons = ["Income statement not obtained -- impure-income check not run"]
+        compliant = False
     if ratio_checks_run == 0:
         # No ratio check could run at all — fail closed rather than let a
         # ticker with zero verified fundamentals data pass as "compliant".
@@ -125,6 +131,7 @@ def screen_instrument(instrument: Instrument, fundamentals: Fundamentals | None 
         reasons=reasons,
         ratios=ratios,
         data_gaps=data_gaps,
+        screened=screened,
     )
 
 
@@ -143,5 +150,6 @@ def screen_universe(instruments: list[Instrument]) -> list[ScreeningResult]:
                 compliant=False,
                 reasons=[f"Screening failed: {exc}"],
                 data_gaps=["all fields (fetch_fundamentals raised)"],
+                screened=False,
             ))
     return results

@@ -136,6 +136,8 @@ def check_exit_risk(
     better. Kept as a documented dead end, not a live option.
     """
     cfg = CONFIG.risk
+    if position.entry_price <= 0:  # e.g. spin-off shares: no cost to measure a loss or gain against
+        return RiskDecision(action="none")
     ret = position.unrealized_return(current_price)
 
     if trailing_stop and atr_pct and atr_pct > 0:
